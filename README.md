@@ -69,4 +69,4 @@ The repository provides the analysis files, application code and saved model obj
 **Course:** Statistical Learning II – Examination Project
 
 ## 10. Acknowledgement
-The study uses the Online Shoppers Purchasing Intention dataset from the UCI Machine Learning Repository. All data sources, software and tools used in the project in the submitted report.
+The study uses the Online Shoppers Purchasing Intention dataset from the UCI Machine Learning Repository. All data sources, software and tools used in the project are in the submitted report.
