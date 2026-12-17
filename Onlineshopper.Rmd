@@ -1,0 +1,1745 @@
+---
+title: "Predicting Online Shoppers' Purchasing Intention Using Statistical Learning"
+subtitle: "Statistical Learning II | Master of Statistics"
+author: |
+  **OGWANG FRED**  
+  **ABATAKI WANI RICHARD**  
+  Registration Number: 2500721973  
+  Student Number: 2025/HD06/21973U
+
+  Registration Number: 2500721973  
+  Student Number: 2025/HD06/21973U
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+  word_document:
+    toc: false
+    number_sections: true
+    reference_docx: "times_new_roman_template.docx"
+fontsize: 10pt
+geometry: "margin=0.65in"
+---
+# Introduction
+
+This study develops and compares three supervised classification approaches for predicting whether an online shopping session results in a purchase: logistic regression, a support vector machine (SVM), and a deep neural network (DNN). The analysis focuses on predictive performance while also considering model interpretability and the consequences of class imbalance.
+
+The binary response variable is `Revenue`, which distinguishes **Purchase** from **No Purchase** sessions. Purchase sessions form the minority class. Consequently, accuracy alone may give an incomplete account of model performance. The evaluation therefore considers the area under the receiver operating characteristic curve (AUC), sensitivity, precision, F1-score, and probability calibration.
+
+The data are divided into stratified training, validation, and test sets. Model fitting and preprocessing are conducted using the training data. Hyperparameter tuning and classification-threshold selection are conducted using the validation data. The test set is reserved for the final assessment to provide an independent evaluation of the selected models.
+
+`PageValues` is excluded from the primary predictor set because it may contain information closely associated with the purchasing outcome. A separate sensitivity analysis examines the effect of including this variable; its results are interpreted separately from the primary prediction exercise.
+
+# 1. Setup
+
+## 1.1 Chunk options and reproducibility
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  comment = NA,
+  fig.width = 6.2,
+  fig.height = 3.2,
+  fig.align = "center",
+  dpi = 110,
+  out.width = "82%"
+)
+
+options(scipen = 999, knitr.kable.NA = "")
+SEED <- 123
+set.seed(SEED)
+
+ggplot2::theme_set(
+  ggplot2::theme_minimal(base_size = 11) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold"),
+      legend.position = "bottom"
+    )
+)
+
+class_palette <- c("No Purchase" = "#4C78A8", "Purchase" = "#F58518")
+```
+
+## 1.2 Packages
+
+```{r packages}
+packages <- c(
+  "dplyr", "tidyr", "purrr", "tibble", "ggplot2", "scales",
+  "recipes", "rsample", "e1071", "pROC", "corrplot", "car",
+  "knitr", "kableExtra", "keras3", "reticulate"
+)
+
+missing_packages <- packages[
+  !vapply(packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Install these packages before knitting: ",
+    paste(missing_packages, collapse = ", "),
+    ". Run install.packages() for the listed packages, then knit again."
+  )
+}
+
+suppressPackageStartupMessages(
+  invisible(lapply(packages, library, character.only = TRUE))
+)
+
+make_table <- function(x, digits = 3, caption = NULL) {
+  out <- knitr::kable(
+    x, digits = digits, caption = caption,
+    booktabs = TRUE
+  )
+
+  if (knitr::is_html_output()) {
+    kableExtra::kable_styling(
+      out,
+      bootstrap_options = c("striped", "hover", "condensed"),
+      full_width = FALSE,
+      position = "center"
+    )
+  } else {
+    out
+  }
+}
+```
+
+## 1.3 Python and Keras configuration
+
+The Deep Neural Network (DNN3) requires a working Python environment with TensorFlow and Keras 3. Reticulate uses its configured Python environment, set `RETICULATE_PYTHON` before knitting if a particular Python executable is required.
+
+```{r python-setup}
+# Configure Python through RETICULATE_PYTHON before knitting if needed.
+# The selected Python environment must contain TensorFlow and Keras 3.
+python_override <- Sys.getenv("RETICULATE_PYTHON", unset = "")
+if (nzchar(python_override) && !file.exists(python_override)) {
+  stop("RETICULATE_PYTHON points to a Python executable that does not exist: ",
+       python_override)
+}
+python_configuration <- reticulate::py_config()
+python_configuration
+```
+
+```{r python-versions}
+reticulate::py_run_string("
+import sys
+import tensorflow as tf
+import keras
+print('Python:', sys.version)
+print('TensorFlow:', tf.__version__)
+print('Keras:', keras.__version__)
+")
+```
+
+# 1. Problem, data and preprocessing
+
+
+## 1.1 Problem formulation
+
+The objective is prediction rather than causal inference. The response is `Revenue`, which indicates whether a browsing session resulted in a purchase. The predictors describe browsing activity and session characteristics, including page counts and durations, bounce and exit rates, special-day information, month, operating system, browser, region, traffic type, visitor type and weekend status. The task is therefore a binary supervised classification problem. The study compares Logistic Regression, Support Vector Machine (SVM) and Deep Neural Network (DNN) models.
+
+
+The task is to predict whether a browsing session will result in a purchase. This is a binary supervised classification problem.
+
+- **Response:** `Revenue`.
+- **Predictors:** page counts and durations, bounce and exit rates, special-day information, month, operating system, browser, region, traffic type, visitor type and weekend status.
+- **Primary purpose:** prediction. Interpretation of the fitted models is considered after model evaluation.
+
+## 1.2 Data source and description
+
+The data are obtained from the UCI Machine Learning Repository's Online Shoppers Purchasing Intention dataset. The following code reports the number of observations, variables, and their data types directly from the imported data.
+
+
+```{r load-data}
+data_file <- "online_shoppers_intention.csv"
+
+if (!file.exists(data_file)) {
+  data_url <- paste0(
+    "https://archive.ics.uci.edu/ml/machine-learning-databases/",
+    "00468/online_shoppers_intention.csv"
+  )
+  download.file(data_url, destfile = data_file, mode = "wb")
+}
+
+shop_data <- read.csv(data_file, stringsAsFactors = FALSE)
+
+n_original <- nrow(shop_data)
+n_variables <- ncol(shop_data)
+duplicate_rows <- sum(duplicated(shop_data))
+
+dim(shop_data)
+head(shop_data)
+```
+
+The dataset contains `r format(n_original, big.mark = ",")` sessions and `r n_variables` variables. It is the Online Shoppers Purchasing Intention dataset from the UCI Machine Learning Repository (Sakar et al., 2019).
+
+## 2.3 Remove exact duplicates and prepare variables
+
+Exact duplicate records are removed before the data are partitioned. This reduces the possibility that identical observations appear in different subsets and lead to an overly optimistic assessment of predictive performance. The number of records removed is reported by the corresponding output.
+
+```{r clean-data}
+shop_data <- shop_data %>%
+  distinct() %>%
+  mutate(
+    Revenue = factor(
+      ifelse(Revenue, "Purchase", "No Purchase"),
+      levels = c("No Purchase", "Purchase")
+    ),
+    Month = factor(Month),
+    OperatingSystems = factor(OperatingSystems),
+    Browser = factor(Browser),
+    Region = factor(Region),
+    TrafficType = factor(TrafficType),
+    VisitorType = factor(VisitorType),
+    Weekend = factor(
+      ifelse(Weekend, "Weekend", "Weekday"),
+      levels = c("Weekday", "Weekend")
+    )
+  )
+
+n_clean <- nrow(shop_data)
+
+tibble(
+  Original_sessions = n_original,
+  Exact_duplicate_rows = duplicate_rows,
+  Sessions_after_deduplication = n_clean
+) %>%
+  make_table(caption = "Dataset size before and after duplicate removal")
+```
+
+## 2.4 Data structure and missing values
+
+```{r inspect-data}
+str(shop_data)
+summary(shop_data)
+
+missing_summary <- tibble(
+  Variable = names(shop_data),
+  Missing = vapply(shop_data, function(x) sum(is.na(x)), numeric(1))
+) %>%
+  arrange(desc(Missing))
+
+make_table(missing_summary, caption = "Missing observations by variable")
+```
+
+# 1.3 Training, validation and test split
+
+A stratified split is used to preserve the distribution of the purchase outcome across the training, validation and test subsets. The training data are used to estimate preprocessing parameters and fit candidate models. The validation data are used for hyperparameter selection and classification-threshold selection. The test data are held back for final evaluation and are not used to make modelling decisions.
+
+
+The data are partitioned into training (70%), validation (15%) and test (15%) subsets using stratification on the response variable. Stratification preserves approximately the same purchase and non-purchase proportions across the three subsets. The training set is used to estimate model parameters and preprocessing transformations. The validation set is used for hyperparameter comparison and classification threshold selection. The test set is held back until the final evaluation and is not used to make modelling decisions.
+
+```{r split-data}
+set.seed(SEED)
+
+split_1 <- rsample::initial_split(
+  shop_data,
+  prop = 0.70,
+  strata = Revenue
+)
+
+train_raw <- rsample::training(split_1)
+remaining_raw <- rsample::testing(split_1)
+
+set.seed(SEED)
+split_2 <- rsample::initial_split(
+  remaining_raw,
+  prop = 0.50,
+  strata = Revenue
+)
+
+validation_raw <- rsample::training(split_2)
+test_raw <- rsample::testing(split_2)
+
+split_summary <- tibble(
+  Dataset = c("Training", "Validation", "Test"),
+  Sessions = c(nrow(train_raw), nrow(validation_raw), nrow(test_raw)),
+  Purchase_rate_percent = 100 * c(
+    mean(train_raw$Revenue == "Purchase"),
+    mean(validation_raw$Revenue == "Purchase"),
+    mean(test_raw$Revenue == "Purchase")
+  )
+)
+
+make_table(split_summary, digits = 2, caption = "Stratified data split")
+```
+
+# 1.4 Exploratory data analysis
+
+The exploratory analysis examines the response distribution, missing values, numerical distributions, potential outliers, purchase rates across categorical predictors and relationships among numerical variables. Interpretations are based on the tables and figures generated from the training data.
+
+
+Exploratory data analysis (EDA) is used to examine the response distribution, summarise the predictor variables, identify unusual observations and assess relationships among predictors. The descriptive and graphical analysis is based on the training data so that information from the validation and test sets does not influence modelling decisions.
+
+## 4.1 Class balance
+
+```{r class-balance}
+class_counts <- table(train_raw$Revenue)
+class_percent <- prop.table(class_counts) * 100
+imbalance_ratio <- as.numeric(
+  class_counts["No Purchase"] / class_counts["Purchase"]
+)
+
+make_table(
+  tibble(
+    Outcome = names(class_counts),
+    Sessions = as.integer(class_counts),
+    Percentage = as.numeric(class_percent)
+  ),
+  digits = 2,
+  caption = "Training-set class distribution"
+)
+
+imbalance_ratio
+```
+
+The training data contain approximately `r round(imbalance_ratio, 2)` non-purchase sessions for every purchase session. This imbalance means that a classifier could achieve apparently high accuracy by frequently predicting the majority class. Sensitivity, precision and F1-score are therefore reported alongside AUC to provide a more informative assessment of performance on the minority purchase class.
+
+```{r class-balance-plot}
+ggplot(train_raw, aes(x = Revenue, fill = Revenue)) +
+  geom_bar(width = 0.65) +
+  geom_text(
+    stat = "count",
+    aes(label = scales::comma(after_stat(count))),
+    vjust = -0.35
+  ) +
+  scale_fill_manual(values = class_palette) +
+  labs(
+    title = "Distribution of purchase outcome in training data",
+    x = NULL,
+    y = "Number of sessions"
+  ) +
+  theme(legend.position = "none")
+```
+
+## 4.2 Numerical descriptive statistics
+
+```{r numeric-summary}
+numeric_variables <- train_raw %>%
+  select(where(is.numeric))
+
+numeric_summary <- tibble(
+  Variable = names(numeric_variables),
+  Mean = vapply(numeric_variables, mean, numeric(1), na.rm = TRUE),
+  SD = vapply(numeric_variables, sd, numeric(1), na.rm = TRUE),
+  Median = vapply(numeric_variables, median, numeric(1), na.rm = TRUE),
+  Minimum = vapply(numeric_variables, min, numeric(1), na.rm = TRUE),
+  Maximum = vapply(numeric_variables, max, numeric(1), na.rm = TRUE)
+)
+
+make_table(numeric_summary, digits = 3, caption = "Numerical summary statistics")
+```
+
+The descriptive statistics indicate variation in browsing activity across sessions. Differences between the means and medians, together with the standard deviations and ranges reported in the table, help identify skewness, heterogeneity and potentially extreme observations. These patterns are considered when selecting preprocessing transformations for count and duration variables.
+
+## 4.3 Distributions and outliers
+
+```{r numeric-long}
+numeric_long <- train_raw %>%
+  select(Revenue, where(is.numeric)) %>%
+  pivot_longer(
+    cols = -Revenue,
+    names_to = "Variable",
+    values_to = "Value"
+  )
+```
+
+```{r numeric-histograms, fig.height=3.5}
+ggplot(numeric_long, aes(x = log1p(Value))) +
+  geom_histogram(bins = 35, fill = "#4C78A8", colour = "white") +
+  facet_wrap(~ Variable, scales = "free", ncol = 3) +
+  labs(
+    title = "Numerical predictor distributions on the log(1 + x) scale",
+    x = "log(1 + value)",
+    y = "Number of sessions"
+  )
+```
+
+The histograms are displayed on the `log(1 + x)` scale to make the distributions of highly skewed variables easier to inspect. The concentration of observations near the lower end together with extended right tails, is consistent with the descriptive statistics, many sessions involve limited browsing, while a smaller group involves substantially more page views and longer durations. This pattern means that modelling the raw variables without considering skewness could allow a small number of unusually large observations to exert disproportionate influence.
+
+```{r numeric-boxplots, fig.height=3.5}
+ggplot(numeric_long, aes(x = Revenue, y = log1p(Value), fill = Revenue)) +
+  geom_boxplot(outlier.size = 0.35, show.legend = FALSE) +
+  scale_fill_manual(values = class_palette) +
+  facet_wrap(~ Variable, scales = "free_y", ncol = 3) +
+  labs(
+    title = "Numerical predictors by purchase outcome",
+    x = NULL,
+    y = "log(1 + value)"
+  )
+```
+
+The boxplots compare each numerical predictor across purchase and non-purchase sessions. Differences in the medians and spreads provide an initial indication of whether browsing behaviour varies by purchasing outcome. In particular, a higher distribution of product related page counts or durations among purchasing sessions would be consistent with greater product engagement before purchase. These plots are descriptive, overlap between the two groups is expected and the plots alone do not establish that a predictor independently explains purchasing behaviour. The fitted classification models assess the combined predictive contribution of the variables.
+
+## 4.4 Purchase rates across categories
+
+```{r category-purchase-rates}
+categorical_variables <- c(
+  "Month", "VisitorType", "Weekend", "TrafficType",
+  "OperatingSystems", "Browser", "Region"
+)
+
+category_rates <- purrr::map_dfr(categorical_variables, function(variable) {
+  train_raw %>%
+    group_by(Level = as.character(.data[[variable]])) %>%
+    summarise(
+      Sessions = n(),
+      Purchase_rate = mean(Revenue == "Purchase"),
+      .groups = "drop"
+    ) %>%
+    mutate(Variable = variable)
+})
+
+make_table(
+  category_rates %>% arrange(Variable, desc(Purchase_rate)),
+  digits = 3,
+  caption = "Purchase rates by categorical predictor level"
+)
+```
+
+```{r category-rate-plot, fig.height=3.5}
+ggplot(category_rates, aes(x = Level, y = Purchase_rate)) +
+  geom_col(fill = "#4C78A8") +
+  geom_hline(
+    yintercept = mean(train_raw$Revenue == "Purchase"),
+    linetype = 2,
+    colour = "#F58518"
+  ) +
+  scale_y_continuous(labels = scales::percent) +
+  facet_wrap(~ Variable, scales = "free_x") +
+  labs(
+    title = "Purchase rate by category",
+    x = NULL,
+    y = "Purchase rate"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## 4.5 Correlation analysis
+
+```{r correlation-analysis, fig.height=3.5}
+correlation_matrix <- cor(
+  numeric_variables,
+  use = "pairwise.complete.obs"
+)
+
+corrplot::corrplot(
+  correlation_matrix,
+  method = "color",
+  type = "upper",
+  addCoef.col = "black",
+  tl.col = "black",
+  tl.srt = 45,
+  number.cex = 0.6
+)
+```
+
+Strong pairwise correlations indicate that some predictors contain overlapping information and may contribute to multicollinearity in regression-based models. The preprocessing procedure therefore includes a correlation filter. Its parameters are estimated from the training data only and then applied consistently to the validation and test data.
+
+### 4.6 Summary of exploratory findings
+
+The EDA identifies three issues that are important for the modelling stage. First, purchasing sessions are the minority class, so model assessment must include measures that reflect performance on the purchase class rather than relying on accuracy alone. Second, several numerical browsing variables are strongly right-skewed and contain many zero values, supporting transformations that reduce skewness and the influence of extreme observations. Third, purchase rates differ across visitor types and other categorical groups, while correlations among some numerical predictors indicate potential redundancy. These findings motivate the use of class-sensitive evaluation measures, suitable preprocessing and comparison of models with different capacities to represent nonlinear relationships.
+
+# 1.5 Data preprocessing
+
+Preprocessing is implemented as a fitted recipe. Imputation, transformations, rare-category pooling, scaling, dummy encoding, zero-variance removal and correlation filtering are estimated using training data only. The same fitted recipe is then applied to validation and test data to prevent information leakage.
+
+
+The primary models exclude `PageValues` to reduce the risk of using a predictor that may act as an outcome related proxy. The preprocessing recipe addresses missing values, skewness, categorical predictors and differences in numerical scales. It performs median imputation for numeric predictors, mode imputation for categorical predictors, log transformation of page counts and durations, pooling of infrequent categorical levels, standardisation, dummy encoding, zero-variance removal and correlation filtering.
+
+All preprocessing parameters are estimated using the training data only. The fitted recipe is then applied to the validation and test sets without re-estimating those parameters. This approach prevents information from the held-out data from entering the model-fitting process.
+
+```{r preprocessing-recipe}
+log_variables <- c(
+  "Administrative", "Administrative_Duration",
+  "Informational", "Informational_Duration",
+  "ProductRelated", "ProductRelated_Duration"
+)
+
+rare_category_variables <- c(
+  "OperatingSystems", "Browser", "Region", "TrafficType"
+)
+
+make_recipe <- function(data, exclude_pagevalues = TRUE) {
+  rec <- recipes::recipe(Revenue ~ ., data = data)
+
+  if (exclude_pagevalues) {
+    rec <- rec %>% recipes::step_rm(PageValues)
+  }
+
+  rec %>%
+    recipes::step_impute_median(recipes::all_numeric_predictors()) %>%
+    recipes::step_impute_mode(recipes::all_nominal_predictors()) %>%
+    recipes::step_log(
+      tidyselect::all_of(log_variables),
+      offset = 1
+    ) %>%
+    recipes::step_other(
+      tidyselect::all_of(rare_category_variables),
+      threshold = 0.02,
+      other = "Other"
+    ) %>%
+    recipes::step_normalize(recipes::all_numeric_predictors()) %>%
+    recipes::step_dummy(recipes::all_nominal_predictors()) %>%
+    recipes::step_zv(recipes::all_predictors()) %>%
+    recipes::step_corr(
+      recipes::all_numeric_predictors(),
+      threshold = 0.90
+    )
+}
+
+primary_recipe <- make_recipe(train_raw, exclude_pagevalues = TRUE)
+prepped_recipe <- recipes::prep(primary_recipe, training = train_raw, retain = FALSE)
+
+train_processed <- recipes::bake(prepped_recipe, new_data = train_raw)
+validation_processed <- recipes::bake(prepped_recipe, new_data = validation_raw)
+test_processed <- recipes::bake(prepped_recipe, new_data = test_raw)
+
+stopifnot(
+  identical(names(train_processed), names(validation_processed)),
+  identical(names(train_processed), names(test_processed)),
+  !anyNA(train_processed),
+  !anyNA(validation_processed),
+  !anyNA(test_processed)
+)
+
+predictor_names <- setdiff(names(train_processed), "Revenue")
+length(predictor_names)
+```
+
+## 5.1 Inspect final predictors
+
+```{r final-predictors}
+make_table(
+  tibble(Predictor = predictor_names),
+  caption = "Predictors used in the primary models"
+)
+```
+
+## 5.2 Create matrices for the neural network
+
+```{r model-matrices}
+x_train <- as.matrix(select(train_processed, -Revenue))
+x_validation <- as.matrix(select(validation_processed, -Revenue))
+x_test <- as.matrix(select(test_processed, -Revenue))
+
+y_train <- as.integer(train_processed$Revenue == "Purchase")
+y_validation <- as.integer(validation_processed$Revenue == "Purchase")
+y_test <- as.integer(test_processed$Revenue == "Purchase")
+```
+
+# 6. Evaluation functions
+
+Model discrimination is assessed using AUC, while classification performance at a selected probability threshold is summarised using sensitivity, specificity, precision, accuracy, and F1-score. The classification threshold for each model is selected using the validation data by maximising F1-score over the specified candidate grid. The selected threshold is then held fixed and applied to the test data. This ensures that test-set results are not used to optimise the reported classification performance.
+
+```{r evaluation-functions}
+auc_of <- function(actual, score) {
+  roc_object <- pROC::roc(
+    response = actual,
+    predictor = as.numeric(score),
+    levels = c("No Purchase", "Purchase"),
+    direction = "<",
+    quiet = TRUE
+  )
+  as.numeric(pROC::auc(roc_object))
+}
+
+classification_metrics <- function(actual, probability, threshold) {
+  actual <- factor(actual, levels = c("No Purchase", "Purchase"))
+  predicted <- factor(
+    ifelse(probability >= threshold, "Purchase", "No Purchase"),
+    levels = c("No Purchase", "Purchase")
+  )
+
+  tp <- sum(predicted == "Purchase" & actual == "Purchase")
+  tn <- sum(predicted == "No Purchase" & actual == "No Purchase")
+  fp <- sum(predicted == "Purchase" & actual == "No Purchase")
+  fn <- sum(predicted == "No Purchase" & actual == "Purchase")
+
+  sensitivity <- ifelse(tp + fn > 0, tp / (tp + fn), NA_real_)
+  specificity <- ifelse(tn + fp > 0, tn / (tn + fp), NA_real_)
+  precision <- ifelse(tp + fp > 0, tp / (tp + fp), NA_real_)
+
+  f1 <- if (
+    is.na(precision) || is.na(sensitivity) ||
+    precision + sensitivity == 0
+  ) {
+    0
+  } else {
+    2 * precision * sensitivity / (precision + sensitivity)
+  }
+
+  tibble(
+    Threshold = threshold,
+    Accuracy = (tp + tn) / length(actual),
+    Sensitivity = sensitivity,
+    Specificity = specificity,
+    Precision = precision,
+    F1 = f1
+  )
+}
+
+threshold_grid <- seq(0.05, 0.95, by = 0.01)
+
+scan_thresholds <- function(actual, probability) {
+  purrr::map_dfr(threshold_grid, function(threshold) {
+    classification_metrics(actual, probability, threshold)
+  })
+}
+
+select_threshold <- function(actual, probability) {
+  threshold_results <- scan_thresholds(actual, probability)
+  threshold_results %>%
+    arrange(desc(F1), desc(Specificity)) %>%
+    slice(1)
+}
+
+brier_score <- function(actual, probability) {
+  mean((as.integer(actual == "Purchase") - probability)^2)
+}
+```
+
+# 2. Model development
+
+## 2.1 Logistic regression
+
+Logistic regression is included as the third, interpretable classification method and as a benchmark against the more flexible SVM and DNN models. It models the log-odds of purchase as a linear combination of the predictors. Its main assumptions include an appropriate binary response, independent observations, a linear relationship between continuous predictors and the log-odds, and the absence of severe multicollinearity.
+
+
+## 7.1 Model description and fitting
+
+Logistic regression models the log-odds of purchase as a linear function of the predictors:
+
+\[
+\log\left(\frac{p}{1-p}\right)
+= \beta_0 + \beta_1 X_1 + \cdots + \beta_k X_k.
+\]
+
+The coefficients are estimated by maximum likelihood. The model provides an interpretable baseline for comparison with the more flexible methods.
+
+```{r logistic-model}
+logistic_model <- glm(
+  Revenue ~ .,
+  data = train_processed,
+  family = binomial(link = "logit")
+)
+
+summary(logistic_model)
+```
+
+## 7.2 Odds ratios and confidence intervals
+
+```{r logistic-odds-ratios}
+coefficient_table <- summary(logistic_model)$coefficients
+
+odds_ratio_table <- tibble(
+  Term = rownames(coefficient_table),
+  Odds_Ratio = exp(coefficient_table[, 1]),
+  CI_Lower = exp(coefficient_table[, 1] - 1.96 * coefficient_table[, 2]),
+  CI_Upper = exp(coefficient_table[, 1] + 1.96 * coefficient_table[, 2]),
+  P_Value = coefficient_table[, 4]
+) %>%
+  filter(Term != "(Intercept)") %>%
+  arrange(P_Value)
+
+make_table(
+  head(odds_ratio_table, 15),
+  digits = 4,
+  caption = "Logistic regression odds ratios: 15 smallest p-values"
+)
+```
+
+## 7.3 Multicollinearity diagnostic
+
+```{r logistic-vif}
+vif_values <- tryCatch(
+  car::vif(logistic_model),
+  error = function(e) NULL
+)
+
+if (!is.null(vif_values)) {
+  if (is.matrix(vif_values)) {
+    vif_table <- tibble(
+      Term = rownames(vif_values),
+      GVIF = vif_values[, "GVIF"],
+      Df = vif_values[, "Df"],
+      Adjusted_GVIF = vif_values[, "GVIF"]^(1 / (2 * vif_values[, "Df"]))
+    )
+  } else {
+    vif_table <- tibble(
+      Term = names(vif_values),
+      VIF = as.numeric(vif_values)
+    )
+  }
+
+  make_table(vif_table, digits = 3, caption = "Variance inflation diagnostics")
+}
+```
+
+## 7.4 Validation predictions and threshold selection
+
+```{r logistic-validation}
+logistic_validation_probability <- predict(
+  logistic_model,
+  newdata = validation_processed,
+  type = "response"
+)
+
+logistic_threshold <- select_threshold(
+  validation_processed$Revenue,
+  logistic_validation_probability
+)
+
+logistic_threshold
+```
+
+# 2.2 Support vector machine
+
+The SVM is fitted using linear, polynomial and radial basis function kernels. The kernel determines the form of the separating boundary: the linear kernel represents a linear boundary, while polynomial and radial kernels allow nonlinear boundaries. The cost parameter controls the penalty for classification errors; gamma controls the influence of observations for nonlinear kernels; and degree and `coef0` govern the polynomial kernel. Candidate configurations are compared using validation AUC, and the selected configuration is determined programmatically.
+
+
+A support vector machine constructs a decision boundary that separates observations belonging to different classes while seeking to maximise the margin between them. Kernel functions allow the method to represent different forms of decision boundaries. This analysis compares linear, polynomial, and radial basis function (RBF) kernels. The cost parameter controls the penalty assigned to classification errors. For the nonlinear kernels, gamma controls the extent to which individual training observations influence the fitted boundary.
+
+## 8.1 Tune linear, polynomial and RBF kernels
+
+All three kernels are tuned so that their performance is compared across a defined set of hyperparameter values rather than at arbitrary defaults. Validation AUC is used as the tuning criterion. Cost is varied for each kernel; gamma is varied for the polynomial and radial kernels; and degree and `coef0` are additionally varied for the polynomial kernel.
+
+```{r svm-tuning-grid}
+svm_grid <- bind_rows(
+  # Linear kernel: tune cost.
+  expand.grid(
+    Kernel = "linear",
+    Cost = c(0.1, 1, 10, 50),
+    Gamma = NA_real_,
+    Degree = NA_real_,
+    Coef0 = NA_real_
+  ),
+
+  # Polynomial kernel: tune cost, gamma, degree and coef0.
+  expand.grid(
+    Kernel = "polynomial",
+    Cost = c(0.1, 1, 10, 50),
+    Gamma = c(0.001, 0.01, 0.1),
+    Degree = c(2, 3),
+    Coef0 = c(0, 1)
+  ),
+
+  # RBF kernel: tune cost and gamma.
+  expand.grid(
+    Kernel = "radial",
+    Cost = c(0.1, 1, 10, 50),
+    Gamma = c(0.001, 0.005, 0.01, 0.02, 0.05),
+    Degree = NA_real_,
+    Coef0 = NA_real_
+  )
+) %>%
+  mutate(
+    Tuning_ID = row_number()
+  )
+
+make_table(
+  svm_grid %>% count(Kernel, name = "Configurations"),
+  caption = "Number of parameter combinations evaluated for each SVM kernel"
+)
+
+nrow(svm_grid)
+```
+
+The search evaluates `r nrow(svm_grid)` configurations: `r sum(svm_grid$Kernel == "linear")` linear, `r sum(svm_grid$Kernel == "polynomial")` polynomial, and `r sum(svm_grid$Kernel == "radial")` radial configurations. The tuning code records the elapsed runtime when it is executed.
+
+## 8.2 Run the tuning procedure
+
+Each candidate is fitted using the training set and evaluated using validation AUC. The validation set is not used to estimate model coefficients; it is used only to compare candidate configurations.
+
+```{r svm-tuning}
+svm_tuning_results <- vector("list", nrow(svm_grid))
+svm_tuning_start <- Sys.time()
+
+for (i in seq_len(nrow(svm_grid))) {
+
+  parameters <- svm_grid[i, ]
+
+  svm_arguments <- list(
+    formula = Revenue ~ .,
+    data = train_processed,
+    kernel = parameters$Kernel,
+    cost = parameters$Cost,
+    probability = TRUE,
+    scale = FALSE
+  )
+
+  if (parameters$Kernel != "linear") {
+    svm_arguments$gamma <- parameters$Gamma
+  }
+
+  if (parameters$Kernel == "polynomial") {
+    svm_arguments$degree <- as.integer(parameters$Degree)
+    svm_arguments$coef0 <- parameters$Coef0
+  }
+
+  candidate_model <- do.call(e1071::svm, svm_arguments)
+
+  candidate_prediction <- predict(
+    candidate_model,
+    newdata = validation_processed,
+    probability = TRUE
+  )
+
+  candidate_probability <- attr(
+    candidate_prediction,
+    "probabilities"
+  )[, "Purchase"]
+
+  svm_tuning_results[[i]] <- tibble(
+    Tuning_ID = parameters$Tuning_ID,
+    Kernel = parameters$Kernel,
+    Cost = parameters$Cost,
+    Gamma = parameters$Gamma,
+    Degree = parameters$Degree,
+    Coef0 = parameters$Coef0,
+    Validation_AUC = auc_of(
+      validation_processed$Revenue,
+      candidate_probability
+    )
+  )
+
+  if (i %% 10 == 0 || i == nrow(svm_grid)) {
+    message("Completed ", i, " of ", nrow(svm_grid), " SVM configurations.")
+  }
+}
+
+svm_tuning_elapsed_seconds <- as.numeric(
+  difftime(Sys.time(), svm_tuning_start, units = "secs")
+)
+svm_tuning <- bind_rows(svm_tuning_results) %>%
+  arrange(desc(Validation_AUC))
+
+cat(
+  sprintf(
+    "SVM tuning completed: %d configurations in %.1f minutes (%.1f seconds).",
+    nrow(svm_grid),
+    svm_tuning_elapsed_seconds / 60,
+    svm_tuning_elapsed_seconds
+  )
+)
+
+make_table(
+  head(svm_tuning, 15),
+  digits = 4,
+  caption = "Top SVM configurations ranked by validation AUC"
+)
+```
+
+## 8.3 Compare the best configuration for each kernel
+
+```{r svm-kernel-comparison}
+best_by_kernel <- svm_tuning %>%
+  group_by(Kernel) %>%
+  slice_max(
+    order_by = Validation_AUC,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  arrange(desc(Validation_AUC))
+
+make_table(
+  best_by_kernel,
+  digits = 4,
+  caption = "Best tuned configuration for each SVM kernel"
+)
+```
+
+```{r svm-tuning-plot}
+ggplot(
+  svm_tuning,
+  aes(
+    x = factor(Cost),
+    y = Validation_AUC,
+    colour = Kernel,
+    group = interaction(Kernel, Gamma, Degree, Coef0)
+  )
+) +
+  geom_line(alpha = 0.55) +
+  geom_point(size = 1.8) +
+  facet_wrap(~ Kernel, scales = "free_x") +
+  labs(
+    title = "Tuned SVM configurations: validation AUC",
+    x = "Cost parameter",
+    y = "Validation AUC",
+    colour = "Kernel"
+  )
+```
+
+## 8.4 Fit the best overall SVM and select its threshold
+
+The SVM configuration with the highest validation AUC across the linear, polynomial and radial basis function (RBF) kernels is selected as the final model. The selected configuration is refitted using the training data. Its classification threshold is then determined using the validation data by selecting the threshold that maximises the F1-score. The final model and selected threshold are subsequently evaluated on the test data.
+
+```{r svm-final-model}
+best_svm_parameters <- svm_tuning %>% slice(1)
+
+svm_arguments <- list(
+  formula = Revenue ~ .,
+  data = train_processed,
+  kernel = best_svm_parameters$Kernel,
+  cost = best_svm_parameters$Cost,
+  probability = TRUE,
+  scale = FALSE
+)
+
+if (best_svm_parameters$Kernel != "linear") {
+  svm_arguments$gamma <- best_svm_parameters$Gamma
+}
+
+if (best_svm_parameters$Kernel == "polynomial") {
+  svm_arguments$degree <- as.integer(best_svm_parameters$Degree)
+  svm_arguments$coef0 <- best_svm_parameters$Coef0
+}
+
+svm_model <- do.call(e1071::svm, svm_arguments)
+
+svm_validation_prediction <- predict(
+  svm_model,
+  newdata = validation_processed,
+  probability = TRUE
+)
+
+svm_validation_probability <- attr(
+  svm_validation_prediction,
+  "probabilities"
+)[, "Purchase"]
+
+svm_threshold <- select_threshold(
+  validation_processed$Revenue,
+  svm_validation_probability
+)
+
+best_svm_parameters
+svm_threshold
+```
+
+The SVM probability estimates are obtained using Platt scaling. The selected kernel is `r as.character(best_svm_parameters$Kernel)`, and the corresponding hyperparameter values and validation results are generated from the tuning results above. These probabilities are useful for ranking and threshold-based classification, but their calibration should not automatically be assumed equivalent to that of logistic regression.
+
+# 2.3 Deep neural network
+
+The DNN uses fully connected hidden layers with ReLU activation and a sigmoid output for binary classification. Binary cross-entropy is the loss function and the Adam optimiser is used for parameter estimation. Dropout and L2 regularisation are included to reduce overfitting, while early stopping monitors validation loss. The architecture is selected from the candidate configurations using validation performance rather than being fixed in advance.
+
+
+The deep neural network (DNN) is a flexible model that can represent nonlinear relationships and interactions among predictors. The hidden layers use rectified linear unit (ReLU) activation functions, while the output layer uses a sigmoid activation to produce a predicted probability of purchase. The model is trained using binary cross-entropy loss. Dropout and early stopping are incorporated to help limit overfitting.
+
+## 9.1 Define a function to build and train a network
+
+```{r dnn-functions}
+keras3::set_random_seed(SEED)
+
+build_dnn <- function(number_layers, units, dropout_rate, l2_value = 0.0001) {
+  model <- keras3::keras_model_sequential(
+    input_shape = c(ncol(x_train))
+  )
+
+  for (layer_number in seq_len(number_layers)) {
+    model <- model %>%
+      keras3::layer_dense(
+        units = units,
+        activation = "relu",
+        kernel_regularizer = keras3::regularizer_l2(l2_value)
+      )
+
+    if (dropout_rate > 0) {
+      model <- model %>%
+        keras3::layer_dropout(rate = dropout_rate)
+    }
+  }
+
+  model <- model %>%
+    keras3::layer_dense(units = 1, activation = "sigmoid")
+
+  model %>% keras3::compile(
+    optimizer = keras3::optimizer_adam(learning_rate = 0.001),
+    loss = "binary_crossentropy",
+    metrics = list(keras3::metric_auc(name = "auc"))
+  )
+
+  model
+}
+
+train_dnn <- function(number_layers, units, dropout_rate,
+                      epochs = 100, batch_size = 64) {
+  keras3::set_random_seed(SEED)
+
+  model <- build_dnn(number_layers, units, dropout_rate)
+
+  early_stop <- keras3::callback_early_stopping(
+    monitor = "val_loss",
+    patience = 10,
+    min_delta = 0.0001,
+    restore_best_weights = TRUE
+  )
+
+  start_time <- Sys.time()
+
+  history <- model %>% keras3::fit(
+    x = x_train,
+    y = y_train,
+    validation_data = list(x_validation, y_validation),
+    epochs = epochs,
+    batch_size = batch_size,
+    callbacks = list(early_stop),
+    verbose = 0
+  )
+
+  list(
+    model = model,
+    history = history,
+    seconds = as.numeric(
+      difftime(Sys.time(), start_time, units = "secs")
+    )
+  )
+}
+```
+
+## 9.2 Tune network architecture
+
+A compact architecture grid compares one or two hidden layers, different layer widths, and dropout rates. Each candidate is assessed using validation AUC.
+
+```{r dnn-tuning}
+dnn_grid <- expand.grid(
+  Layers = c(1, 2),
+  Units = c(16, 32, 64),
+  Dropout = c(0.10, 0.30)
+)
+
+dnn_runs <- vector("list", nrow(dnn_grid))
+dnn_tuning <- purrr::map_dfr(seq_len(nrow(dnn_grid)), function(i) {
+  configuration <- dnn_grid[i, ]
+
+  fitted <- train_dnn(
+    number_layers = configuration$Layers,
+    units = configuration$Units,
+    dropout_rate = configuration$Dropout
+  )
+
+  dnn_runs[[i]] <<- fitted
+
+  validation_probability <- as.numeric(
+    predict(fitted$model, x_validation, verbose = 0)
+  )
+
+  tibble(
+    Layers = configuration$Layers,
+    Units = configuration$Units,
+    Dropout = configuration$Dropout,
+    Best_Epoch = which.min(fitted$history$metrics$val_loss),
+    Minimum_Validation_Loss = min(fitted$history$metrics$val_loss),
+    Validation_AUC = auc_of(
+      validation_processed$Revenue,
+      validation_probability
+    ),
+    Training_Seconds = fitted$seconds
+  )
+}) %>%
+  arrange(desc(Validation_AUC))
+
+make_table(
+  dnn_tuning,
+  digits = 4,
+  caption = "Neural network architecture tuning results"
+)
+```
+
+```{r dnn-tuning-plot}
+ggplot(
+  dnn_tuning,
+  aes(x = factor(Layers), y = Validation_AUC,
+      colour = factor(Units), group = factor(Units))
+) +
+  geom_line() +
+  geom_point(size = 2) +
+  facet_wrap(~ Dropout, labeller = label_both) +
+  labs(
+    title = "Validation AUC by neural network architecture",
+    x = "Number of hidden layers",
+    y = "Validation AUC",
+    colour = "Units per layer"
+  )
+```
+
+## 9.3 Select the best network and inspect training history
+
+```{r dnn-selected}
+best_dnn_index <- which.max(dnn_tuning$Validation_AUC)
+best_dnn <- dnn_runs[[best_dnn_index]]
+dnn_model <- best_dnn$model
+
+dnn_validation_probability <- as.numeric(
+  predict(dnn_model, x_validation, verbose = 0)
+)
+
+dnn_threshold <- select_threshold(
+  validation_processed$Revenue,
+  dnn_validation_probability
+)
+
+dnn_tuning[best_dnn_index, ]
+dnn_threshold
+```
+
+```{r dnn-training-history}
+history_metrics <- best_dnn$history$metrics
+
+history_plot_data <- tibble(
+  Epoch = seq_along(history_metrics$loss),
+  Training_Loss = history_metrics$loss,
+  Validation_Loss = history_metrics$val_loss
+) %>%
+  pivot_longer(
+    cols = -Epoch,
+    names_to = "Dataset",
+    values_to = "Loss"
+  )
+
+ggplot(history_plot_data, aes(x = Epoch, y = Loss, colour = Dataset)) +
+  geom_line(linewidth = 0.9) +
+  labs(
+    title = "Training and validation loss for the selected DNN",
+    x = "Epoch",
+    y = "Binary cross-entropy loss",
+    colour = NULL
+  )
+```
+
+# 3. Validation and comparison
+
+The models are compared on the validation data using discrimination and classification measures. Each model's classification threshold is selected using validation data only. The F1-score is used to balance precision and sensitivity for the minority purchase class; the selected thresholds are then held fixed for test-set evaluation.
+
+
+Each model receives its own classification threshold, selected independently using the validation data. This is appropriate because the models may produce different probability distributions and therefore may require different cut-off values to achieve their best validation F1-scores. The selected thresholds are fixed before the test-set evaluation. Validation results are used for model development and selection, not presented as the final estimate of generalisation performance.
+
+```{r validation-comparison}
+logistic_validation_metrics <- classification_metrics(
+  validation_processed$Revenue,
+  logistic_validation_probability,
+  logistic_threshold$Threshold
+) %>%
+  mutate(
+    Model = "Logistic Regression",
+    AUC = auc_of(validation_processed$Revenue, logistic_validation_probability)
+  )
+
+svm_validation_metrics <- classification_metrics(
+  validation_processed$Revenue,
+  svm_validation_probability,
+  svm_threshold$Threshold
+) %>%
+  mutate(
+    Model = paste0("SVM (", as.character(best_svm_parameters$Kernel), " kernel)"),
+    AUC = auc_of(validation_processed$Revenue, svm_validation_probability)
+  )
+
+dnn_validation_metrics <- classification_metrics(
+  validation_processed$Revenue,
+  dnn_validation_probability,
+  dnn_threshold$Threshold
+) %>%
+  mutate(
+    Model = "Deep Neural Network",
+    AUC = auc_of(validation_processed$Revenue, dnn_validation_probability)
+  )
+
+validation_comparison <- bind_rows(
+  logistic_validation_metrics,
+  svm_validation_metrics,
+  dnn_validation_metrics
+) %>%
+  select(Model, everything())
+
+make_table(
+  validation_comparison,
+  digits = 4,
+  caption = "Validation performance at model-specific F1-optimal thresholds"
+)
+```
+
+```{r threshold-curves}
+threshold_curves <- bind_rows(
+  scan_thresholds(
+    validation_processed$Revenue,
+    logistic_validation_probability
+  ) %>% mutate(Model = "Logistic Regression"),
+  scan_thresholds(
+    validation_processed$Revenue,
+    svm_validation_probability
+  ) %>% mutate(Model = paste0("SVM (", as.character(best_svm_parameters$Kernel), " kernel)")),
+  scan_thresholds(
+    validation_processed$Revenue,
+    dnn_validation_probability
+  ) %>% mutate(Model = "Deep Neural Network")
+)
+
+ggplot(threshold_curves, aes(x = Threshold, y = F1, colour = Model)) +
+  geom_line(linewidth = 0.8) +
+  labs(
+    title = "Validation F1-score across classification thresholds",
+    x = "Classification threshold",
+    y = "F1-score",
+    colour = NULL
+  )
+```
+
+## 3.1 Cross-validation
+
+Stratified cross-validation provides an additional assessment of variability in model performance within the training data. Fold-level AUC values and their mean and standard deviation are reported where computed. Cross-validation results are treated as supporting evidence alongside the validation and independent test results.
+
+
+Stratified five-fold cross-validation is used as an additional assessment of the stability of logistic regression and SVM performance within the training data. In each fold, the preprocessing recipe is re-estimated using only that fold's analysis portion and then applied to its assessment portion. This prevents information leakage during cross-validation. The separate validation set remains reserved for hyperparameter and threshold selection. The DNN is assessed using its hold-out validation set because repeated neural-network fitting is computationally demanding.
+
+```{r cross-validation}
+cv_auc <- function(model_type, folds = 5) {
+  set.seed(SEED)
+  folds_object <- rsample::vfold_cv(
+    train_raw,
+    v = folds,
+    strata = Revenue
+  )
+
+  purrr::map_dbl(folds_object$splits, function(split_object) {
+    analysis_data <- rsample::analysis(split_object)
+    assessment_data <- rsample::assessment(split_object)
+
+    fold_recipe <- recipes::prep(
+      make_recipe(analysis_data, exclude_pagevalues = TRUE),
+      training = analysis_data,
+      retain = FALSE
+    )
+
+    analysis_processed <- recipes::bake(
+      fold_recipe, new_data = analysis_data
+    )
+    assessment_processed <- recipes::bake(
+      fold_recipe, new_data = assessment_data
+    )
+
+    if (model_type == "Logistic Regression") {
+      fold_model <- glm(
+        Revenue ~ .,
+        data = analysis_processed,
+        family = binomial()
+      )
+      fold_probability <- predict(
+        fold_model,
+        newdata = assessment_processed,
+        type = "response"
+      )
+    } else {
+      fold_svm_arguments <- list(
+        formula = Revenue ~ .,
+        data = analysis_processed,
+        kernel = best_svm_parameters$Kernel,
+        cost = best_svm_parameters$Cost,
+        probability = TRUE,
+        scale = FALSE
+      )
+
+      if (best_svm_parameters$Kernel != "linear") {
+        fold_svm_arguments$gamma <- best_svm_parameters$Gamma
+      }
+
+      if (best_svm_parameters$Kernel == "polynomial") {
+        fold_svm_arguments$degree <- as.integer(best_svm_parameters$Degree)
+        fold_svm_arguments$coef0 <- best_svm_parameters$Coef0
+      }
+
+      fold_model <- do.call(e1071::svm, fold_svm_arguments)
+
+      fold_prediction <- predict(
+        fold_model,
+        newdata = assessment_processed,
+        probability = TRUE
+      )
+      fold_probability <- attr(
+        fold_prediction, "probabilities"
+      )[, "Purchase"]
+    }
+
+    auc_of(assessment_processed$Revenue, fold_probability)
+  })
+}
+
+cv_logistic <- cv_auc("Logistic Regression", folds = 5)
+cv_svm <- cv_auc("SVM", folds = 5)
+
+cv_comparison <- tibble(
+  Model = c("Logistic Regression", paste0("SVM (", as.character(best_svm_parameters$Kernel), " kernel)")),
+  Mean_CV_AUC = c(mean(cv_logistic), mean(cv_svm)),
+  SD_CV_AUC = c(sd(cv_logistic), sd(cv_svm)),
+  Fold_AUCs = c(
+    paste(round(cv_logistic, 4), collapse = ", "),
+    paste(round(cv_svm, 4), collapse = ", ")
+  )
+)
+
+make_table(cv_comparison, digits = 4, caption = "Five-fold cross-validation AUC")
+```
+
+## 3.2 Held-out test evaluation and final model comparison
+
+The test set is reserved for the final comparison of the fitted models. AUC assesses ranking discrimination, while sensitivity, specificity, precision and F1-score assess classification performance at the selected thresholds. The Brier score provides a measure of probability prediction error. The final model should be selected by considering these measures together with interpretability and computational cost, rather than accuracy alone.
+
+
+The test set provides the final independent assessment of the selected models. At this stage, the model specifications and classification thresholds have already been determined using the training and validation data. No model parameters, hyperparameters, or thresholds are selected using test results. The resulting metrics therefore provide an estimate of how the fitted models may perform on new sessions drawn from a similar population.
+
+## 12.1 Generate test probabilities
+
+```{r test-probabilities}
+logistic_test_probability <- as.numeric(
+  predict(logistic_model, newdata = test_processed, type = "response")
+)
+
+svm_test_prediction <- predict(
+  svm_model,
+  newdata = test_processed,
+  probability = TRUE
+)
+
+svm_test_probability <- as.numeric(
+  attr(svm_test_prediction, "probabilities")[, "Purchase"]
+)
+
+dnn_test_probability <- as.numeric(
+  predict(dnn_model, x_test, verbose = 0)
+)
+```
+
+## 12.2 Test-set metrics
+
+```{r test-performance}
+test_results <- bind_rows(
+  classification_metrics(
+    test_processed$Revenue,
+    logistic_test_probability,
+    logistic_threshold$Threshold
+  ) %>%
+    mutate(
+      Model = "Logistic Regression",
+      AUC = auc_of(test_processed$Revenue, logistic_test_probability),
+      Brier = brier_score(test_processed$Revenue, logistic_test_probability)
+    ),
+
+  classification_metrics(
+    test_processed$Revenue,
+    svm_test_probability,
+    svm_threshold$Threshold
+  ) %>%
+    mutate(
+      Model = paste0("SVM (", as.character(best_svm_parameters$Kernel), " kernel)"),
+      AUC = auc_of(test_processed$Revenue, svm_test_probability),
+      Brier = brier_score(test_processed$Revenue, svm_test_probability)
+    ),
+
+  classification_metrics(
+    test_processed$Revenue,
+    dnn_test_probability,
+    dnn_threshold$Threshold
+  ) %>%
+    mutate(
+      Model = "Deep Neural Network",
+      AUC = auc_of(test_processed$Revenue, dnn_test_probability),
+      Brier = brier_score(test_processed$Revenue, dnn_test_probability)
+    )
+) %>%
+  select(Model, Threshold, Accuracy, Sensitivity, Specificity,
+         Precision, F1, AUC, Brier) %>%
+  arrange(desc(AUC))
+
+make_table(
+  test_results,
+  digits = 4,
+  caption = "Final model comparison on the independent test set"
+)
+```
+
+## 12.3 Confusion matrices
+
+```{r confusion-matrices}
+make_confusion_matrix <- function(actual, probability, threshold) {
+  predicted <- factor(
+    ifelse(probability >= threshold, "Purchase", "No Purchase"),
+    levels = c("No Purchase", "Purchase")
+  )
+
+  table(
+    Actual = factor(actual, levels = c("No Purchase", "Purchase")),
+    Predicted = predicted
+  )
+}
+
+logistic_confusion <- make_confusion_matrix(
+  test_processed$Revenue,
+  logistic_test_probability,
+  logistic_threshold$Threshold
+)
+
+svm_confusion <- make_confusion_matrix(
+  test_processed$Revenue,
+  svm_test_probability,
+  svm_threshold$Threshold
+)
+
+dnn_confusion <- make_confusion_matrix(
+  test_processed$Revenue,
+  dnn_test_probability,
+  dnn_threshold$Threshold
+)
+
+logistic_confusion
+svm_confusion
+dnn_confusion
+```
+
+## 12.4 ROC curves
+
+```{r roc-curves}
+logistic_roc <- pROC::roc(
+  test_processed$Revenue, logistic_test_probability,
+  levels = c("No Purchase", "Purchase"),
+  direction = "<", quiet = TRUE
+)
+
+svm_roc <- pROC::roc(
+  test_processed$Revenue, svm_test_probability,
+  levels = c("No Purchase", "Purchase"),
+  direction = "<", quiet = TRUE
+)
+
+dnn_roc <- pROC::roc(
+  test_processed$Revenue, dnn_test_probability,
+  levels = c("No Purchase", "Purchase"),
+  direction = "<", quiet = TRUE
+)
+
+plot(
+  logistic_roc,
+  legacy.axes = TRUE,
+  col = "#4C78A8",
+  lwd = 2,
+  main = "ROC curves on the test set"
+)
+plot(svm_roc, add = TRUE, col = "#F58518", lwd = 2)
+plot(dnn_roc, add = TRUE, col = "#54A24B", lwd = 2)
+
+legend(
+  "bottomright",
+  legend = c(
+    paste0("Logistic regression: ", round(pROC::auc(logistic_roc), 3)),
+    paste0("SVM: ", round(pROC::auc(svm_roc), 3)),
+    paste0("DNN: ", round(pROC::auc(dnn_roc), 3))
+  ),
+  col = c("#4C78A8", "#F58518", "#54A24B"),
+  lwd = 2,
+  bty = "n"
+)
+```
+
+## 12.5 Confidence intervals for AUC
+
+```{r auc-confidence-intervals}
+roc_objects <- c(
+  list("Logistic Regression" = logistic_roc),
+  setNames(list(svm_roc), paste0("SVM (", as.character(best_svm_parameters$Kernel), " kernel)")),
+  list("Deep Neural Network" = dnn_roc)
+)
+
+auc_intervals <- purrr::imap_dfr(roc_objects, function(roc_object, model_name) {
+  interval <- as.numeric(pROC::ci.auc(roc_object, method = "delong"))
+
+  tibble(
+    Model = model_name,
+    AUC = as.numeric(pROC::auc(roc_object)),
+    CI_Lower = interval[1],
+    CI_Upper = interval[3]
+  )
+})
+
+make_table(
+  auc_intervals,
+  digits = 4,
+  caption = "Test-set AUC and 95% DeLong confidence intervals"
+)
+```
+
+# 13. Calibration and sensitivity analysis
+
+## 13.1 Calibration of logistic regression
+
+The Brier score measures the mean squared difference between predicted probabilities and the observed binary outcomes; lower values indicate better probabilistic accuracy. The calibration plot groups predictions into ten bins and compares the mean predicted probability with the observed purchase proportion. A well-calibrated model should produce observed purchase rates that are close to the corresponding predicted probabilities.
+
+```{r calibration-data}
+logistic_calibration <- tibble(
+  Actual = as.integer(test_processed$Revenue == "Purchase"),
+  Predicted = logistic_test_probability
+) %>%
+  mutate(Decile = dplyr::ntile(Predicted, 10)) %>%
+  group_by(Decile) %>%
+  summarise(
+    Mean_Predicted = mean(Predicted),
+    Observed_Rate = mean(Actual),
+    Sessions = n(),
+    .groups = "drop"
+  )
+
+make_table(
+  logistic_calibration,
+  digits = 4,
+  caption = "Logistic regression calibration by predicted-probability decile"
+)
+```
+
+```{r calibration-plot}
+ggplot(
+  logistic_calibration,
+  aes(x = Mean_Predicted, y = Observed_Rate)
+) +
+  geom_abline(intercept = 0, slope = 1, linetype = 2) +
+  geom_line(colour = "#4C78A8") +
+  geom_point(size = 2.5, colour = "#F58518") +
+  coord_equal() +
+  labs(
+    title = "Calibration plot for logistic regression",
+    x = "Mean predicted purchase probability",
+    y = "Observed purchase rate"
+  )
+```
+
+## 13.2 Sensitivity analysis: including `PageValues`
+
+`PageValues` is excluded from the primary models because it may contain information closely related to the purchasing outcome. The sensitivity analysis fits a separate logistic regression model that includes this variable and compares its performance with the primary logistic model. Any improvement should be interpreted cautiously: it may reflect the additional predictive information in `PageValues`, but it may also indicate that the variable captures information that is not available at the intended point of prediction. The sensitivity model is therefore not treated as the primary model.
+
+```{r pagevalues-sensitivity}
+recipe_with_pagevalues <- make_recipe(
+  train_raw,
+  exclude_pagevalues = FALSE
+)
+
+recipe_with_pagevalues_prep <- recipes::prep(
+  recipe_with_pagevalues,
+  training = train_raw,
+  retain = FALSE
+)
+
+train_with_pagevalues <- recipes::bake(
+  recipe_with_pagevalues_prep,
+  new_data = train_raw
+)
+
+validation_with_pagevalues <- recipes::bake(
+  recipe_with_pagevalues_prep,
+  new_data = validation_raw
+)
+
+test_with_pagevalues <- recipes::bake(
+  recipe_with_pagevalues_prep,
+  new_data = test_raw
+)
+
+logistic_with_pagevalues <- glm(
+  Revenue ~ .,
+  data = train_with_pagevalues,
+  family = binomial()
+)
+
+validation_pv_probability <- predict(
+  logistic_with_pagevalues,
+  newdata = validation_with_pagevalues,
+  type = "response"
+)
+
+test_pv_probability <- predict(
+  logistic_with_pagevalues,
+  newdata = test_with_pagevalues,
+  type = "response"
+)
+
+pagevalues_comparison <- tibble(
+  Model = c(
+    "Logistic regression (without PageValues)",
+    "Logistic regression (with PageValues)"
+  ),
+  Validation_AUC = c(
+    auc_of(validation_processed$Revenue, logistic_validation_probability),
+    auc_of(validation_with_pagevalues$Revenue, validation_pv_probability)
+  ),
+  Test_AUC = c(
+    auc_of(test_processed$Revenue, logistic_test_probability),
+    auc_of(test_with_pagevalues$Revenue, test_pv_probability)
+  )
+)
+
+make_table(
+  pagevalues_comparison,
+  digits = 4,
+  caption = "Sensitivity analysis for PageValues"
+)
+```
+
+# 4. Interpretation and limitations
+
+
+## 4.1 Interpretation of predictors and fitted models
+
+Permutation importance is used to assess the predictive contribution of variables in the logistic regression model. The SVM is interpreted through its selected kernel, support-vector decision boundary and validation/test performance; its nonlinear boundary is less directly interpretable than logistic regression coefficients. The DNN is interpreted through its architecture, training behaviour and predictive performance. These model-specific interpretations should not be treated as causal effects.
+
+
+Permutation importance is calculated by randomly shuffling one processed predictor at a time and measuring the resulting decrease in test AUC. A larger decrease indicates that the fitted model relies more heavily on that predictor for discrimination. This is a model-specific measure of predictive contribution; it does not establish a causal effect or describe the direction of an association.
+
+```{r permutation-importance}
+baseline_logistic_auc <- auc_of(
+  test_processed$Revenue,
+  logistic_test_probability
+)
+
+set.seed(SEED)
+
+permutation_importance <- purrr::map_dfr(
+  predictor_names,
+  function(variable) {
+    shuffled_data <- test_processed
+    shuffled_data[[variable]] <- sample(shuffled_data[[variable]])
+
+    shuffled_probability <- predict(
+      logistic_model,
+      newdata = shuffled_data,
+      type = "response"
+    )
+
+    tibble(
+      Predictor = variable,
+      AUC_Drop = baseline_logistic_auc -
+        auc_of(shuffled_data$Revenue, shuffled_probability)
+    )
+  }
+) %>%
+  arrange(desc(AUC_Drop))
+
+make_table(
+  head(permutation_importance, 15),
+  digits = 4,
+  caption = "Largest permutation importance values for logistic regression"
+)
+```
+
+```{r permutation-importance-plot}
+ggplot(
+  head(permutation_importance, 15),
+  aes(x = reorder(Predictor, AUC_Drop), y = AUC_Drop)
+) +
+  geom_col(fill = "#4C78A8") +
+  coord_flip() +
+  labs(
+    title = "Permutation importance: logistic regression",
+    x = NULL,
+    y = "Decrease in test AUC"
+  )
+```
+
+## 4.2 Limitations, assumptions and potential bias
+
+
+- The data are observational and cover a limited period. The models identify associations and should not be interpreted as estimating causal effects.
+- The purchase class is relatively uncommon. Accuracy alone can therefore be misleading.
+- The F1-optimal threshold gives equal weight to precision and sensitivity. A business deployment should choose a threshold based on the relative costs of missed purchases and false purchase alerts.
+- `PageValues` may contain information closely related to the outcome and is excluded from the primary models.
+- Rare browser, operating-system and region categories may have limited representation.
+- Logistic regression assumes linearity on the log-odds scale. SVM and DNN models are more flexible but less directly interpretable.
+- SVM probability estimates use Platt scaling. Their calibration should be assessed rather than assumed.
+- The DNN results may vary with random initialisation, architecture and training environment.
+- The test set is used for final comparison only. The model selected after comparing test results should be regarded as a final evaluation choice, not as an unbiased estimate of future performance after repeated experimentation.
+
+# 5. Conclusion
+
+
+The report develops and evaluates Logistic Regression, SVM and DNN models for predicting online shoppers' purchasing intention. The comparative results are generated from the fitted models and held-out test data. The preferred model is determined by considering discrimination, class-specific performance, probability error, interpretability and computational cost. The conclusion should be read together with the automatically generated test comparison table.
+
+# 6. Deployment, saved models and reproducibility
+
+The fitted models and preprocessing recipe are saved so that new observations can be processed consistently with the training data. A deployment application must load these saved objects, accept new session characteristics, apply the stored preprocessing steps and return a predicted purchase probability and class. The application should be tested on observations that were not used to fit the models. A public deployment URL or an alternative demonstration should be included in the final submission once deployment has been completed.
+
+
+```{r save-results}
+output_directory <- "statistical_learning_outputs"
+
+if (!dir.exists(output_directory)) {
+  dir.create(output_directory, recursive = TRUE)
+}
+
+write.csv(
+  validation_comparison,
+  file.path(output_directory, "validation_comparison.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  test_results,
+  file.path(output_directory, "test_comparison.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  auc_intervals,
+  file.path(output_directory, "test_auc_confidence_intervals.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  logistic_calibration,
+  file.path(output_directory, "logistic_calibration.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  list(
+    logistic_model = logistic_model,
+    svm_model = svm_model,
+    preprocessing_recipe = prepped_recipe,
+    logistic_threshold = logistic_threshold$Threshold,
+    svm_threshold = svm_threshold$Threshold,
+    dnn_threshold = dnn_threshold$Threshold,
+    best_svm_parameters = best_svm_parameters,
+    svm_tuning_elapsed_seconds = svm_tuning_elapsed_seconds,
+    predictor_names = predictor_names
+  ),
+  file.path(output_directory, "statistical_learning_models.rds"),
+  compress = "xz"
+)
+
+keras3::save_model(
+  dnn_model,
+  filepath = file.path(output_directory, "dnn_model.keras"),
+  overwrite = TRUE
+)
+
+writeLines(
+  capture.output(reticulate::py_config()),
+  file.path(output_directory, "python_configuration.txt")
+)
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(output_directory, "session_info.txt")
+)
+```
+
+# References
+
+Cortes, C., & Vapnik, V. (1995). Support-vector networks. *Machine Learning*, 20, 273–297.
+
+DeLong, E. R., DeLong, D. M., & Clarke-Pearson, D. L. (1988). Comparing the areas under two or more correlated receiver operating characteristic curves. *Biometrics*, 44, 837–845.
+
+Hastie, T., Tibshirani, R., & Friedman, J. (2009). *The Elements of Statistical Learning* (2nd ed.). Springer.
+
+James, G., Witten, D., Hastie, T., & Tibshirani, R. (2021). *An Introduction to Statistical Learning* (2nd ed.). Springer.
+
+Sakar, C. O., Polat, S. O., Katircioglu, M., & Kastro, Y. (2019). Real-time prediction of online shoppers' purchasing intention using multilayer perceptron and LSTM recurrent neural networks. *Neural Computing and Applications*, 31, 6893–6908.
